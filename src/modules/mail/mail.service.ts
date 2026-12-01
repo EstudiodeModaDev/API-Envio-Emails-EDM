@@ -9,12 +9,55 @@ import { ConfigService } from '@nestjs/config';
 import { ClientSecretCredential } from '@azure/identity';
 import { Client } from '@microsoft/microsoft-graph-client';
 import { SendMailRequestDto } from './DTO/graphMail';
+import { metrics, SpanStatusCode, trace } from '@opentelemetry/api';
+
+const tracer = trace.getTracer('mail-api.mail-service');
+const meter = metrics.getMeter('mail-api.mail-service');
+const mailsSentCounter = meter.createCounter('mail.sent', {
+  description: 'Correos procesados a traves de Microsoft Graph',
+});
+const mailSendDuration = meter.createHistogram('mail.send.duration', {
+  description: 'Duracion del envio de correos via Microsoft Graph',
+  unit: 'ms',
+});
 
 @Injectable()
 export class MailService {
   constructor(private config: ConfigService) {}
 
-  async sendMail({ senderMail, ...mailData }: SendMailRequestDto) {
+  async sendMail(request: SendMailRequestDto) {
+    return tracer.startActiveSpan('mail.send', async (span) => {
+      const start = performance.now();
+      const sender = request.senderMail?.trim().toLowerCase() || 'unknown';
+      span.setAttribute('mail.sender', sender);
+
+      try {
+        const result = await this.doSendMail(request);
+        mailsSentCounter.add(1, { 'mail.sender': sender, outcome: 'success' });
+        if (result?.graph.id) {
+          span.setAttribute('mail.graph.id', String(result.graph.id));
+        }
+        return result;
+      } catch (error: unknown) {
+        const err = error instanceof Error ? error : new Error(String(error));
+        mailsSentCounter.add(1, {
+          'mail.sender': sender,
+          outcome: 'error',
+          'error.type': err.constructor.name,
+        });
+        span.recordException(err);
+        span.setStatus({ code: SpanStatusCode.ERROR, message: err.message });
+        throw error;
+      } finally {
+        mailSendDuration.record(performance.now() - start, {
+          'mail.sender': sender,
+        });
+        span.end();
+      }
+    });
+  }
+
+  private async doSendMail({ senderMail, ...mailData }: SendMailRequestDto) {
     if (!mailData) {
       throw new BadRequestException(
         'No se proporciono informacion de correo valida',
@@ -131,20 +174,25 @@ export class MailService {
     });
   }
 
+
   private handleGraphError(error: any, fallbackMessage: string): never {
-    const statusCode = error?.statusCode ?? error?.code ?? 500;
+    const statusCode = Number(error?.statusCode ?? error?.status ?? 500);
     const graphCode = error?.body?.error?.code ?? error?.code ?? null;
-    const graphMessage = error?.body?.error?.message ?? error?.message ?? null;
+    const graphMessage =
+      error?.body?.error?.message ?? error?.message ?? null;
+
+    const normalizedMessage = graphMessage?.toLowerCase() ?? '';
 
     if (
       statusCode === 403 ||
       graphCode === 'ErrorAccessDenied' ||
-      graphMessage?.toLowerCase().includes('access denied')
+      graphCode === 'Authorization_RequestDenied' ||
+      normalizedMessage.includes('access denied') ||
+      normalizedMessage.includes('insufficient privileges')
     ) {
       throw new ForbiddenException({
         message: fallbackMessage,
-        detail:
-          'Microsoft Graph rechazo la operacion por permisos insuficientes sobre el buzon. Verifica que la app tenga permisos de aplicacion Mail.ReadWrite y Mail.Send con admin consent, y que el buzon exista y este habilitado.',
+        detail: 'Microsoft Graph rechazo la operacion por permisos insuficientes. Verifica los permisos de la aplicacion y el admin consent.',
         graph: {
           code: graphCode,
           message: graphMessage,
@@ -155,8 +203,7 @@ export class MailService {
     if (statusCode === 404 || graphCode === 'ResourceNotFound') {
       throw new NotFoundException({
         message: fallbackMessage,
-        detail:
-          'El buzon indicado no existe en Microsoft 365 o no es accesible con el identificador enviado.',
+        detail: 'El recurso indicado no existe o no es accesible.',
         graph: {
           code: graphCode,
           message: graphMessage,
@@ -164,11 +211,38 @@ export class MailService {
       });
     }
 
-    if (statusCode === 401 || graphCode === 'InvalidAuthenticationToken') {
+    if (
+      statusCode === 401 ||
+      graphCode === 'InvalidAuthenticationToken'
+    ) {
+      throw new UnauthorizedException({
+        message: fallbackMessage,
+        detail: 'Microsoft Graph rechazo el token de acceso. Revisa las credenciales y la autenticacion.',
+        graph: {
+          code: graphCode,
+          message: graphMessage,
+        },
+      });
+    }
+
+    if (statusCode === 429) {
+      throw new HttpException(
+        {
+          message: fallbackMessage,
+          detail: 'Microsoft Graph ha limitado temporalmente las solicitudes.',
+          graph: {
+            code: graphCode,
+            message: graphMessage,
+          },
+        },
+        429,
+      );
+    }
+
+    if (statusCode >= 500) {
       throw new ServiceUnavailableException({
         message: fallbackMessage,
-        detail:
-          'Microsoft Graph rechazo el token de acceso. Revisa TENANT_ID, CLIENT_ID, CLIENT_SECRET y el admin consent de la aplicacion.',
+        detail: 'Microsoft Graph presenta un error temporal o no está disponible.',
         graph: {
           code: graphCode,
           message: graphMessage,
@@ -185,4 +259,5 @@ export class MailService {
       },
     });
   }
+
 }

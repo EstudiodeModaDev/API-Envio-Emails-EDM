@@ -1,3 +1,5 @@
+// OpenTelemetry debe inicializarse antes de cargar cualquier otro modulo
+import './instrumentation';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 import { ValidationPipe } from '@nestjs/common';
