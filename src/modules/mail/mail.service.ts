@@ -1,9 +1,11 @@
 import {
   BadRequestException,
   ForbiddenException,
+  HttpException,
   Injectable,
   NotFoundException,
   ServiceUnavailableException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ClientSecretCredential } from '@azure/identity';
@@ -16,6 +18,30 @@ const meter = metrics.getMeter('mail-api.mail-service');
 const mailsSentCounter = meter.createCounter('mail.sent', {
   description: 'Correos procesados a traves de Microsoft Graph',
 });
+interface GraphMessage {
+  id?: string;
+  internetMessageId?: string;
+  conversationId?: string;
+  webLink?: string;
+  createdDateTime?: string;
+  lastModifiedDateTime?: string;
+  subject?: string;
+}
+
+interface GraphUser {
+  id?: string;
+  mail?: string;
+  userPrincipalName?: string;
+}
+
+interface GraphErrorLike {
+  statusCode?: number | string;
+  status?: number | string;
+  code?: string;
+  message?: string;
+  body?: { error?: { code?: string; message?: string } };
+}
+
 const mailSendDuration = meter.createHistogram('mail.send.duration', {
   description: 'Duracion del envio de correos via Microsoft Graph',
   unit: 'ms',
@@ -81,9 +107,9 @@ export class MailService {
     }
 
     try {
-      const draftMessage = await graphClient
+      const draftMessage = (await graphClient
         .api(`/users/${normalizedSender}/messages`)
-        .post(mailData.message);
+        .post(mailData.message)) as GraphMessage;
 
       await graphClient
         .api(`/users/${normalizedSender}/messages/${draftMessage.id}/send`)
@@ -102,7 +128,7 @@ export class MailService {
           subject: draftMessage.subject ?? mailData.message.subject,
         },
       };
-    } catch (error: any) {
+    } catch (error: unknown) {
       this.handleGraphError(
         error,
         `No fue posible enviar el correo usando el buzon ${normalizedSender}`,
@@ -112,7 +138,7 @@ export class MailService {
 
   isAllowedMail(mail: string): boolean {
     const allowedMails = this.config
-      .getOrThrow('ALLOWED_MAILS')
+      .getOrThrow<string>('ALLOWED_MAILS')
       .split(',')
       .map((m) => m.trim().toLowerCase());
 
@@ -127,9 +153,9 @@ export class MailService {
 
     try {
       const graphClient = await this.createGraphClient();
-      const mailboxInfo = await graphClient
+      const mailboxInfo = (await graphClient
         .api(`/users/${mailbox}?$select=id,mail,userPrincipalName`)
-        .get();
+        .get()) as GraphUser;
 
       return {
         ok: true,
@@ -142,7 +168,7 @@ export class MailService {
           userPrincipalName: mailboxInfo.userPrincipalName ?? null,
         },
       };
-    } catch (error: any) {
+    } catch (error: unknown) {
       this.handleGraphError(
         error,
         `No fue posible validar el acceso al buzon ${mailbox}`,
@@ -152,9 +178,9 @@ export class MailService {
 
   private async createGraphClient() {
     const credential = new ClientSecretCredential(
-      this.config.getOrThrow('TENANT_ID'),
-      this.config.getOrThrow('CLIENT_ID'),
-      this.config.getOrThrow('CLIENT_SECRET'),
+      this.config.getOrThrow<string>('TENANT_ID'),
+      this.config.getOrThrow<string>('CLIENT_ID'),
+      this.config.getOrThrow<string>('CLIENT_SECRET'),
     );
 
     const token = await credential.getToken(
@@ -174,12 +200,13 @@ export class MailService {
     });
   }
 
-
-  private handleGraphError(error: any, fallbackMessage: string): never {
-    const statusCode = Number(error?.statusCode ?? error?.status ?? 500);
-    const graphCode = error?.body?.error?.code ?? error?.code ?? null;
-    const graphMessage =
-      error?.body?.error?.message ?? error?.message ?? null;
+  private handleGraphError(error: unknown, fallbackMessage: string): never {
+    const err: GraphErrorLike =
+      typeof error === 'object' && error !== null ? error : {};
+    const statusCode = Number(err.statusCode ?? err.status ?? 500);
+    const graphCode: string | null = err.body?.error?.code ?? err.code ?? null;
+    const graphMessage: string | null =
+      err.body?.error?.message ?? err.message ?? null;
 
     const normalizedMessage = graphMessage?.toLowerCase() ?? '';
 
@@ -192,7 +219,8 @@ export class MailService {
     ) {
       throw new ForbiddenException({
         message: fallbackMessage,
-        detail: 'Microsoft Graph rechazo la operacion por permisos insuficientes. Verifica los permisos de la aplicacion y el admin consent.',
+        detail:
+          'Microsoft Graph rechazo la operacion por permisos insuficientes. Verifica los permisos de la aplicacion y el admin consent.',
         graph: {
           code: graphCode,
           message: graphMessage,
@@ -211,13 +239,11 @@ export class MailService {
       });
     }
 
-    if (
-      statusCode === 401 ||
-      graphCode === 'InvalidAuthenticationToken'
-    ) {
+    if (statusCode === 401 || graphCode === 'InvalidAuthenticationToken') {
       throw new UnauthorizedException({
         message: fallbackMessage,
-        detail: 'Microsoft Graph rechazo el token de acceso. Revisa las credenciales y la autenticacion.',
+        detail:
+          'Microsoft Graph rechazo el token de acceso. Revisa las credenciales y la autenticacion.',
         graph: {
           code: graphCode,
           message: graphMessage,
@@ -242,7 +268,8 @@ export class MailService {
     if (statusCode >= 500) {
       throw new ServiceUnavailableException({
         message: fallbackMessage,
-        detail: 'Microsoft Graph presenta un error temporal o no está disponible.',
+        detail:
+          'Microsoft Graph presenta un error temporal o no está disponible.',
         graph: {
           code: graphCode,
           message: graphMessage,
@@ -259,5 +286,4 @@ export class MailService {
       },
     });
   }
-
 }
